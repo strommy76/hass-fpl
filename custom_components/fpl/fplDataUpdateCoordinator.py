@@ -29,6 +29,11 @@ SCAN_INTERVAL = timedelta(seconds=1200)
 # Anything more than 15 days may cause Cloudflare to block all of our requests.
 HOURLY_USAGE_BACKFILL_DAYS = 15
 HOURLY_USAGE_START_HOUR = 4
+# Provisional: a day FPL has not completed after this many days is treated as
+# permanently incomplete and its available hours are published. Observed
+# completion lag is under one day (yesterday is complete by the afternoon);
+# settle by measuring the longest lag before a day's closing reading appears.
+INCOMPLETE_DAY_GRACE_DAYS = 2
 # FPL rounds kwhActual, netDelivered and netReceived to 0.01 kWh, so
 # delivered - received can differ from kwhActual by up to 3 x 0.005 kWh.
 CHANNEL_TOLERANCE_KWH = 0.015
@@ -255,16 +260,29 @@ class FplDataUpdateCoordinator(DataUpdateCoordinator):
                             )
                             hourly = []
                         if not _is_hourly_day_complete(hourly, target_date):
-                            # Statistics are append-only and contiguous: a day
-                            # FPL has not finished stops the run, and the next
-                            # update resumes from it.
-                            _LOGGER.debug(
-                                "FPL hourly day incomplete: account=%s date=%s readings=%d",
+                            if (
+                                now.date() - target_date
+                            ).days <= INCOMPLETE_DAY_GRACE_DAYS:
+                                # Statistics are append-only and contiguous: a
+                                # day FPL may still finish stops the run, and
+                                # the next update resumes from it.
+                                _LOGGER.debug(
+                                    "FPL hourly day incomplete: account=%s date=%s readings=%d",
+                                    account,
+                                    target_date,
+                                    len(hourly),
+                                )
+                                break
+                            # Past the grace period the day will not complete:
+                            # publish the hours it has rather than stall.
+                            _LOGGER.warning(
+                                "FPL hourly day still incomplete after %d days, "
+                                "publishing %d available hours: account=%s date=%s",
+                                INCOMPLETE_DAY_GRACE_DAYS,
+                                len(hourly),
                                 account,
                                 target_date,
-                                len(hourly),
                             )
-                            break
                         all_hourly.extend(hourly)
                         if len(target_dates) > 1:
                             await asyncio.sleep(1)

@@ -203,12 +203,12 @@ class HourlySchedulingTests(unittest.IsolatedAsyncioTestCase):
         coordinator._get_last_statistics = AsyncMock(return_value=last or {})
         return coordinator
 
-    async def run_update(self, coordinator):
+    async def run_update(self, coordinator, now=datetime(2026, 7, 27, 4)):
         with (
             patch.object(
                 coordinator_module.dt_util,
                 "now",
-                return_value=datetime(2026, 7, 27, 4, tzinfo=FPL_TIMEZONE),
+                return_value=now.replace(tzinfo=FPL_TIMEZONE),
             ),
             patch.object(coordinator_module.asyncio, "sleep", new=AsyncMock()),
         ):
@@ -294,6 +294,41 @@ class HourlySchedulingTests(unittest.IsolatedAsyncioTestCase):
         await self.run_update(coordinator)
         self.assertEqual(
             self.fetched_dates(coordinator), [date(2026, 7, 25), date(2026, 7, 26)]
+        )
+
+    async def test_resumes_correctly_in_standard_time(self):
+        # Last published hour 23:00-24:00 EST on 11-24 starts 04:00 UTC 11-25.
+        last_start = datetime(2026, 11, 25, 4, tzinfo=UTC)
+        coordinator = self.make_coordinator(
+            lambda _account, _premise, target: hourly_day(target, complete=True),
+            {"fpl:123_hourly_usage": (last_start, 1.0)},
+        )
+
+        await self.run_update(coordinator, now=datetime(2026, 11, 27, 4))
+
+        self.assertEqual(
+            self.fetched_dates(coordinator), [date(2026, 11, 25), date(2026, 11, 26)]
+        )
+
+    async def test_publishes_available_hours_of_day_past_grace_period(self):
+        last_start = datetime(2026, 7, 22, 3, tzinfo=UTC)  # end of 07-21 EDT
+        stale = date(2026, 7, 22)
+        coordinator = self.make_coordinator(
+            lambda _account, _premise, target: hourly_day(
+                target, complete=target != stale
+            ),
+            {"fpl:123_hourly_usage": (last_start, 1.0)},
+        )
+
+        await self.run_update(coordinator)
+
+        self.assertEqual(
+            self.fetched_dates(coordinator),
+            [date(2026, 7, day) for day in range(22, 27)],
+        )
+        self.assertEqual(
+            len(coordinator._publish_hourly_statistics.await_args.args[1]),
+            23 + 4 * 24,
         )
 
 

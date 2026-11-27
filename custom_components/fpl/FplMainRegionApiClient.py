@@ -528,20 +528,6 @@ class FplMainRegionApiClient:
                     type(hourly_usage_block).__name__,
                     len(hourly_usage),
                 )
-                # TEMP DIAGNOSTIC (fork only, remove after reading): which
-                # per-hour fields does FPL return for a net-metered account?
-                if hourly_usage and not getattr(self, "_row_sample_logged", False):
-                    self._row_sample_logged = True
-                    _LOGGER.warning(
-                        "TEMP DIAGNOSTIC data_keys=%s block_keys=%s rows=%s",
-                        sorted(json_data.keys()),
-                        (
-                            sorted(hourly_usage_block.keys())
-                            if isinstance(hourly_usage_block, dict)
-                            else None
-                        ),
-                        hourly_usage[:13:12],
-                    )
 
                 for hour_usage in hourly_usage:
                     if not isinstance(hour_usage, dict):

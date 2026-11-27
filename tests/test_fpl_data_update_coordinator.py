@@ -44,297 +44,292 @@ class HourlyCompletionTests(unittest.TestCase):
         )
 
 
+UTC = coordinator_module.dt_util.UTC
+
+
+def hour(read_hour, kwh, cost=0.1, delivered=None, received=None, day=26):
+    """Return one FPL hourly reading ending at read_hour on 2026-07-<day>."""
+    row = {
+        "readTime": datetime(2026, 7, day, read_hour),
+        "kwhActual": kwh,
+        "billingCharged": cost,
+    }
+    if delivered is not None:
+        row["netDelivered"] = delivered
+        row["netReceived"] = received
+    return row
+
+
+async def publish(hourly, last=None):
+    """Publish hourly rows and return {statistic_id: (metadata, rows)}."""
+    coordinator = object.__new__(FplDataUpdateCoordinator)
+    coordinator.hass = object()
+    with patch.object(
+        coordinator_module, "async_add_external_statistics"
+    ) as add_statistics:
+        await coordinator._publish_hourly_statistics("account", hourly, last or {})
+    return {
+        call.args[1]["statistic_id"]: (call.args[1], call.args[2])
+        for call in add_statistics.call_args_list
+    }
+
+
+def states(published, statistic_id):
+    return [row["state"] for row in published[statistic_id][1]]
+
+
+def sums(published, statistic_id):
+    return [round(row["sum"], 4) for row in published[statistic_id][1]]
+
+
+class HourImportExportTests(unittest.TestCase):
+    """Test the per-hour import/export source selection."""
+
+    def test_uses_meter_channels_for_mixed_hour(self):
+        # Observed 2026-11-12 14:00: 0.54 in, 2.52 out, net -1.98.
+        self.assertEqual(
+            coordinator_module._hour_import_export(
+                {"kwhActual": -1.98, "netDelivered": 0.54, "netReceived": 2.52}
+            ),
+            (0.54, 2.52),
+        )
+
+    def test_splits_net_on_sign_without_channels(self):
+        split = coordinator_module._hour_import_export
+        self.assertEqual(split({"kwhActual": 1.5}), (1.5, 0.0))
+        self.assertEqual(split({"kwhActual": -2.0}), (0.0, 2.0))
+
+    def test_falls_back_to_net_when_channels_disagree(self):
+        # Zero-filled channels on an hour with real usage must not erase it.
+        self.assertEqual(
+            coordinator_module._hour_import_export(
+                {"kwhActual": 1.5, "netDelivered": 0.0, "netReceived": 0.0}
+            ),
+            (1.5, 0.0),
+        )
+
+    def test_accepts_channel_rounding_within_tolerance(self):
+        # Observed 2026-11-12 09:00: 2.79 - 0.14 = 2.65 vs kwhActual 2.66.
+        self.assertEqual(
+            coordinator_module._hour_import_export(
+                {"kwhActual": 2.66, "netDelivered": 2.79, "netReceived": 0.14}
+            ),
+            (2.79, 0.14),
+        )
+
+
 class HourlyPublishingTests(unittest.IsolatedAsyncioTestCase):
-    """Test correction of previously imported hourly statistics."""
+    """Test append-only publishing of hourly statistics."""
 
-    async def test_republishes_existing_hours_from_preceding_sum(self):
-        coordinator = object.__new__(FplDataUpdateCoordinator)
-        coordinator.hass = object()
-        coordinator._get_last_sum = AsyncMock(
-            return_value=(
-                999.0,
-                datetime(2026, 7, 27, 4, tzinfo=coordinator_module.dt_util.UTC),
-            )
+    async def test_first_publish_starts_sums_at_zero(self):
+        published = await publish(
+            [hour(11, 1.5, 0.2), hour(12, -1.98, 0.02, 0.54, 2.52), hour(13, 0.0)]
         )
-        coordinator._get_sum_before = AsyncMock(
-            side_effect=lambda statistic_id, _start: {
-                "fpl:account_hourly_usage": 100.0,
-                "fpl:account_hourly_cost": 50.0,
-            }.get(statistic_id, 0.0)
-        )
-        hourly = [
-            {
-                "readTime": datetime(2026, 7, 26, 21),
-                "kwhActual": 2.0,
-                "billingCharged": 0.2,
-            },
-            {
-                "readTime": datetime(2026, 7, 26, 22),
-                "kwhActual": 3.0,
-                "billingCharged": 0.3,
-            },
-        ]
 
-        with patch.object(
-            coordinator_module, "async_add_external_statistics"
-        ) as add_statistics:
-            await coordinator._publish_hourly_statistics("account", hourly)
-
-        self.assertEqual(len(add_statistics.call_args_list), 2)
-        for call in add_statistics.call_args_list:
-            self.assertIs(
-                call.args[1]["mean_type"], coordinator_module.StatisticMeanType.NONE
-            )
-
-        calls_by_id = {
-            call.args[1]["statistic_id"]: call for call in add_statistics.call_args_list
-        }
-        self.assertIn("fpl:account_hourly_usage", calls_by_id)
-        self.assertIn("fpl:account_hourly_cost", calls_by_id)
-        usage_metadata = calls_by_id["fpl:account_hourly_usage"].args[1]
-        cost_metadata = calls_by_id["fpl:account_hourly_cost"].args[1]
         self.assertEqual(
-            usage_metadata["unit_class"], coordinator_module.EnergyConverter.UNIT_CLASS
-        )
-        self.assertIsNone(cost_metadata["unit_class"])
-        usage = calls_by_id["fpl:account_hourly_usage"].args[2]
-        cost = calls_by_id["fpl:account_hourly_cost"].args[2]
-        self.assertEqual([row["state"] for row in usage], [2.0, 3.0])
-        self.assertEqual([row["sum"] for row in usage], [102.0, 105.0])
-        self.assertEqual([row["sum"] for row in cost], [50.2, 50.5])
-
-    async def test_splits_net_metered_hours_into_usage_and_return(self):
-        coordinator = object.__new__(FplDataUpdateCoordinator)
-        coordinator.hass = object()
-        coordinator._get_sum_before = AsyncMock(
-            side_effect=lambda statistic_id, _start: {
-                "fpl:account_hourly_usage": 100.0,
-                "fpl:account_hourly_cost": 50.0,
-                "fpl:account_hourly_return": 10.0,
-            }[statistic_id]
-        )
-        hourly = [
-            {
-                "readTime": datetime(2026, 7, 26, hour),
-                "kwhActual": kwh,
-                "billingCharged": cost,
-            }
-            for hour, kwh, cost in [(11, 1.5, 0.2), (12, -2.0, -0.3), (13, 0.0, 0.0)]
-        ]
-
-        with patch.object(
-            coordinator_module, "async_add_external_statistics"
-        ) as add_statistics:
-            await coordinator._publish_hourly_statistics("account", hourly)
-
-        calls_by_id = {
-            call.args[1]["statistic_id"]: call for call in add_statistics.call_args_list
-        }
-        self.assertEqual(
-            set(calls_by_id),
+            set(published),
             {
                 "fpl:account_hourly_usage",
                 "fpl:account_hourly_cost",
                 "fpl:account_hourly_return",
             },
         )
-        return_metadata = calls_by_id["fpl:account_hourly_return"].args[1]
+        for metadata, _rows in published.values():
+            self.assertIs(
+                metadata["mean_type"], coordinator_module.StatisticMeanType.NONE
+            )
         self.assertEqual(
-            return_metadata["unit_class"], coordinator_module.EnergyConverter.UNIT_CLASS
+            published["fpl:account_hourly_return"][0]["unit_class"],
+            coordinator_module.EnergyConverter.UNIT_CLASS,
         )
-        self.assertEqual(return_metadata["unit_of_measurement"], "kWh")
-        usage = calls_by_id["fpl:account_hourly_usage"].args[2]
-        returned = calls_by_id["fpl:account_hourly_return"].args[2]
-        cost = calls_by_id["fpl:account_hourly_cost"].args[2]
-        self.assertEqual([row["state"] for row in usage], [1.5, 0.0, 0.0])
-        self.assertEqual([row["sum"] for row in usage], [101.5, 101.5, 101.5])
-        self.assertEqual([row["state"] for row in returned], [0.0, 2.0, 0.0])
-        self.assertEqual([row["sum"] for row in returned], [10.0, 12.0, 12.0])
-        # Cost stays net: credits for returned energy reduce the bill.
-        self.assertEqual([round(row["sum"], 2) for row in cost], [50.2, 49.9, 49.9])
+        self.assertIsNone(published["fpl:account_hourly_cost"][0]["unit_class"])
+        self.assertEqual(
+            states(published, "fpl:account_hourly_usage"), [1.5, 0.54, 0.0]
+        )
+        self.assertEqual(sums(published, "fpl:account_hourly_usage"), [1.5, 2.04, 2.04])
+        self.assertEqual(
+            states(published, "fpl:account_hourly_return"), [0.0, 2.52, 0.0]
+        )
+        self.assertEqual(sums(published, "fpl:account_hourly_cost"), [0.2, 0.22, 0.32])
 
-    async def test_prefers_meter_delivered_and_received_channels(self):
-        coordinator = object.__new__(FplDataUpdateCoordinator)
-        coordinator.hass = object()
-        coordinator._get_sum_before = AsyncMock(return_value=0.0)
-        # A mixed hour: 1.0 imported and 3.0 exported, net -2.0.
-        hourly = [
+    async def test_appends_only_hours_after_last_published_hour(self):
+        last_start = datetime(2026, 7, 26, 15, tzinfo=UTC)  # 11:00-12:00 EDT
+        published = await publish(
+            [hour(11, 9.0), hour(12, 9.0), hour(13, 2.0), hour(14, -1.0)],
             {
-                "readTime": datetime(2026, 7, 26, 9),
-                "kwhActual": -2.0,
-                "netDelivered": 1.0,
-                "netReceived": 3.0,
-                "billingCharged": -0.1,
-            }
-        ]
+                "fpl:account_hourly_usage": (last_start, 100.0),
+                "fpl:account_hourly_cost": (last_start, 50.0),
+                "fpl:account_hourly_return": (last_start, 10.0),
+            },
+        )
 
-        with patch.object(
-            coordinator_module, "async_add_external_statistics"
-        ) as add_statistics:
-            await coordinator._publish_hourly_statistics("account", hourly)
+        # Hours ending 11:00 and 12:00 are already published and untouched.
+        self.assertEqual(states(published, "fpl:account_hourly_usage"), [2.0, 0.0])
+        self.assertEqual(sums(published, "fpl:account_hourly_usage"), [102.0, 102.0])
+        self.assertEqual(sums(published, "fpl:account_hourly_return"), [10.0, 11.0])
+        self.assertEqual(sums(published, "fpl:account_hourly_cost"), [50.1, 50.2])
 
-        calls_by_id = {
-            call.args[1]["statistic_id"]: call for call in add_statistics.call_args_list
-        }
-        usage = calls_by_id["fpl:account_hourly_usage"].args[2]
-        returned = calls_by_id["fpl:account_hourly_return"].args[2]
-        self.assertEqual([row["state"] for row in usage], [1.0])
-        self.assertEqual([row["state"] for row in returned], [3.0])
+    async def test_no_return_statistic_for_accounts_that_never_exported(self):
+        published = await publish([hour(11, 1.0), hour(12, 2.0)])
+
+        self.assertNotIn("fpl:account_hourly_return", published)
 
     async def test_keeps_return_series_continuous_on_days_without_export(self):
-        coordinator = object.__new__(FplDataUpdateCoordinator)
-        coordinator.hass = object()
-        coordinator._get_sum_before = AsyncMock(
-            side_effect=lambda statistic_id, _start: {
-                "fpl:account_hourly_usage": 100.0,
-                "fpl:account_hourly_cost": 50.0,
-                "fpl:account_hourly_return": 10.0,
-            }[statistic_id]
+        last_start = datetime(2026, 7, 26, 15, tzinfo=UTC)
+        published = await publish(
+            [hour(13, 1.0)],
+            {"fpl:account_hourly_return": (last_start, 10.0)},
         )
-        hourly = [
-            {
-                "readTime": datetime(2026, 7, 26, 21),
-                "kwhActual": 1.0,
-                "billingCharged": 0.1,
-            }
-        ]
 
-        with patch.object(
-            coordinator_module, "async_add_external_statistics"
-        ) as add_statistics:
-            await coordinator._publish_hourly_statistics("account", hourly)
-
-        calls_by_id = {
-            call.args[1]["statistic_id"]: call for call in add_statistics.call_args_list
-        }
-        self.assertIn("fpl:account_hourly_return", calls_by_id)
-        returned = calls_by_id["fpl:account_hourly_return"].args[2]
-        self.assertEqual([row["sum"] for row in returned], [10.0])
+        self.assertEqual(sums(published, "fpl:account_hourly_return"), [10.0])
 
 
 class HourlySchedulingTests(unittest.IsolatedAsyncioTestCase):
-    """Test retry and startup repair scheduling."""
+    """Test which days are fetched and published."""
 
-    def make_coordinator(self, hourly_response) -> FplDataUpdateCoordinator:
+    def make_coordinator(self, hourly_response, last=None):
         coordinator = object.__new__(FplDataUpdateCoordinator)
         coordinator.api = SimpleNamespace(
             async_get_data=AsyncMock(
                 return_value={
-                    CONF_ACCOUNTS: ["account"],
-                    "account": {"premise": "premise"},
+                    CONF_ACCOUNTS: ["123"],
+                    "123": {"premise": "premise"},
                 }
             ),
             apiClient=SimpleNamespace(get_hourly_usage=AsyncMock()),
         )
         coordinator.api.apiClient.get_hourly_usage.side_effect = hourly_response
         coordinator._publish_hourly_statistics = AsyncMock()
-        coordinator._get_last_sum = AsyncMock(
-            return_value=(1.0, datetime(2026, 7, 26, tzinfo=FPL_TIMEZONE))
-        )
-        coordinator._hourly_backfill_pending = False
-        coordinator._finalized_hourly_dates = set()
+        coordinator._get_last_statistics = AsyncMock(return_value=last or {})
         return coordinator
 
-    async def test_retries_incomplete_day_then_stops_after_finalized_import(self):
-        target_date = date(2026, 7, 26)
-        responses = [
-            hourly_day(target_date, complete=False),
-            hourly_day(target_date, complete=True),
-        ]
-        coordinator = self.make_coordinator(lambda *_: responses.pop(0))
-
-        with patch.object(
-            coordinator_module.dt_util,
-            "now",
-            return_value=datetime(2026, 7, 27, 4, tzinfo=FPL_TIMEZONE),
-        ):
-            await coordinator._async_update_data()
-            self.assertEqual(coordinator._publish_hourly_statistics.await_count, 0)
-
-            await coordinator._async_update_data()
-            self.assertEqual(coordinator._publish_hourly_statistics.await_count, 1)
-
-            await coordinator._async_update_data()
-
-        self.assertEqual(coordinator.api.apiClient.get_hourly_usage.await_count, 2)
-        self.assertEqual(coordinator._publish_hourly_statistics.await_count, 1)
-
-    async def test_repairs_recent_window_only_once_per_startup(self):
-        today = date(2026, 7, 27)
-        coordinator = self.make_coordinator(
-            lambda _account, _premise, target: hourly_day(
-                target if isinstance(target, date) else target.date(),
-                complete=True,
-            )
-        )
-        coordinator._hourly_backfill_pending = True
-
+    async def run_update(self, coordinator, now=datetime(2026, 7, 27, 4)):
         with (
             patch.object(
                 coordinator_module.dt_util,
                 "now",
-                return_value=datetime(2026, 7, 27, 4, tzinfo=FPL_TIMEZONE),
+                return_value=now.replace(tzinfo=FPL_TIMEZONE),
             ),
             patch.object(coordinator_module.asyncio, "sleep", new=AsyncMock()),
         ):
             await coordinator._async_update_data()
-            await coordinator._async_update_data()
 
-        self.assertEqual(
-            coordinator.api.apiClient.get_hourly_usage.await_count,
-            HOURLY_USAGE_BACKFILL_DAYS,
-        )
-        requested_dates = {
+    def fetched_dates(self, coordinator):
+        return [
             call.args[2]
             for call in coordinator.api.apiClient.get_hourly_usage.await_args_list
-        }
-        self.assertEqual(
-            requested_dates,
-            {
-                today - timedelta(days=offset)
-                for offset in range(1, HOURLY_USAGE_BACKFILL_DAYS + 1)
-            },
+        ]
+
+    async def test_backfills_window_when_nothing_published(self):
+        today = date(2026, 7, 27)
+        coordinator = self.make_coordinator(
+            lambda _account, _premise, target: hourly_day(target, complete=True)
         )
 
-    async def test_publishes_complete_days_when_middle_day_is_incomplete(self):
-        today = date(2026, 7, 27)
-        incomplete_date = today - timedelta(days=7)
-        incomplete_returned = False
+        await self.run_update(coordinator)
 
-        def hourly_response(_account, _premise, target):
-            nonlocal incomplete_returned
-            complete = target != incomplete_date or incomplete_returned
-            if target == incomplete_date:
-                incomplete_returned = True
+        self.assertEqual(
+            self.fetched_dates(coordinator),
+            [
+                today - timedelta(days=offset)
+                for offset in range(HOURLY_USAGE_BACKFILL_DAYS, 0, -1)
+            ],
+        )
+        self.assertEqual(
+            len(coordinator._publish_hourly_statistics.await_args.args[1]),
+            HOURLY_USAGE_BACKFILL_DAYS * 24,
+        )
+
+    async def test_resumes_after_last_published_day(self):
+        # Last published hour 23:00-24:00 EDT on 07-24 starts 03:00 UTC 07-25.
+        last_start = datetime(2026, 7, 25, 3, tzinfo=UTC)
+        coordinator = self.make_coordinator(
+            lambda _account, _premise, target: hourly_day(target, complete=True),
+            {"fpl:123_hourly_usage": (last_start, 1.0)},
+        )
+
+        await self.run_update(coordinator)
+
+        self.assertEqual(
+            self.fetched_dates(coordinator), [date(2026, 7, 25), date(2026, 7, 26)]
+        )
+
+    async def test_up_to_date_fetches_nothing(self):
+        last_start = datetime(2026, 7, 27, 3, tzinfo=UTC)  # end of 07-26 EDT
+        coordinator = self.make_coordinator(
+            lambda *_: self.fail("should not fetch"),
+            {"fpl:123_hourly_usage": (last_start, 1.0)},
+        )
+
+        await self.run_update(coordinator)
+
+        coordinator._publish_hourly_statistics.assert_not_awaited()
+
+    async def test_incomplete_day_stops_run_and_next_update_resumes_it(self):
+        last_start = datetime(2026, 7, 24, 3, tzinfo=UTC)  # end of 07-23 EDT
+        incomplete = {date(2026, 7, 25)}
+
+        def response(_account, _premise, target):
+            complete = target not in incomplete
+            incomplete.discard(target)
             return hourly_day(target, complete=complete)
 
-        coordinator = self.make_coordinator(hourly_response)
-        coordinator._hourly_backfill_pending = True
-
-        with (
-            patch.object(
-                coordinator_module.dt_util,
-                "now",
-                return_value=datetime(2026, 7, 27, 4, tzinfo=FPL_TIMEZONE),
-            ),
-            patch.object(coordinator_module.asyncio, "sleep", new=AsyncMock()),
-        ):
-            await coordinator._async_update_data()
-            self.assertTrue(coordinator._hourly_backfill_pending)
-            self.assertEqual(coordinator._publish_hourly_statistics.await_count, 1)
-            self.assertEqual(
-                len(coordinator._publish_hourly_statistics.await_args.args[1]),
-                (HOURLY_USAGE_BACKFILL_DAYS - 1) * 24,
-            )
-
-            await coordinator._async_update_data()
-
-        self.assertFalse(coordinator._hourly_backfill_pending)
-        self.assertEqual(
-            coordinator.api.apiClient.get_hourly_usage.await_count,
-            HOURLY_USAGE_BACKFILL_DAYS * 2,
+        coordinator = self.make_coordinator(
+            response, {"fpl:123_hourly_usage": (last_start, 1.0)}
         )
-        self.assertEqual(coordinator._publish_hourly_statistics.await_count, 2)
+
+        await self.run_update(coordinator)
+        # 07-24 is published; 07-25 is incomplete, so 07-26 is not fetched.
+        self.assertEqual(
+            self.fetched_dates(coordinator), [date(2026, 7, 24), date(2026, 7, 25)]
+        )
+        self.assertEqual(
+            len(coordinator._publish_hourly_statistics.await_args.args[1]), 24
+        )
+
+        coordinator.api.apiClient.get_hourly_usage.reset_mock()
+        coordinator._get_last_statistics.return_value = {
+            "fpl:123_hourly_usage": (datetime(2026, 7, 25, 3, tzinfo=UTC), 2.0)
+        }
+        await self.run_update(coordinator)
+        self.assertEqual(
+            self.fetched_dates(coordinator), [date(2026, 7, 25), date(2026, 7, 26)]
+        )
+
+    async def test_resumes_correctly_in_standard_time(self):
+        # Last published hour 23:00-24:00 EST on 11-24 starts 04:00 UTC 11-25.
+        last_start = datetime(2026, 11, 25, 4, tzinfo=UTC)
+        coordinator = self.make_coordinator(
+            lambda _account, _premise, target: hourly_day(target, complete=True),
+            {"fpl:123_hourly_usage": (last_start, 1.0)},
+        )
+
+        await self.run_update(coordinator, now=datetime(2026, 11, 27, 4))
+
+        self.assertEqual(
+            self.fetched_dates(coordinator), [date(2026, 11, 25), date(2026, 11, 26)]
+        )
+
+    async def test_publishes_available_hours_of_day_past_grace_period(self):
+        last_start = datetime(2026, 7, 22, 3, tzinfo=UTC)  # end of 07-21 EDT
+        stale = date(2026, 7, 22)
+        coordinator = self.make_coordinator(
+            lambda _account, _premise, target: hourly_day(
+                target, complete=target != stale
+            ),
+            {"fpl:123_hourly_usage": (last_start, 1.0)},
+        )
+
+        await self.run_update(coordinator)
+
+        self.assertEqual(
+            self.fetched_dates(coordinator),
+            [date(2026, 7, day) for day in range(22, 27)],
+        )
+        self.assertEqual(
+            len(coordinator._publish_hourly_statistics.await_args.args[1]),
+            23 + 4 * 24,
+        )
 
 
 if __name__ == "__main__":

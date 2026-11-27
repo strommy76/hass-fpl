@@ -104,6 +104,8 @@ Hourly data for the Energy Dashboard comes from **external statistics**, not the
 3. Solar / net-metered accounts: under return to grid, pick `FPL <account> Hourly Return` → statistic ID `fpl:<account>_hourly_return`. Hourly usage and return come from the meter's delivered and received channels; where FPL omits them, hours with a net export count as return and hours with a net import count as usage. The return statistic appears only once the account has returned energy.
 4. Replace `<account>` with your FPL account number. On first setup, wait a few minutes for the integration to backfill hourly data before expecting charts to populate.
 
+Hourly statistics are append-only: each update fetches the complete days after the last published hour (at most the last 15 days) and never rewrites hours already published. Hours published by an earlier version keep their values. To rebuild them, clear the three `fpl:<account>_hourly_*` statistics (the recorder's `recorder/clear_statistics` WebSocket command) and restart Home Assistant; the last 15 days are then fetched again. A day FPL leaves incomplete for more than 2 days is published with the hours it has, and a warning is logged.
+
 ---
 
 ## Development

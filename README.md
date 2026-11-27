@@ -101,7 +101,7 @@ Hourly data for the Energy Dashboard comes from **external statistics**, not the
 2. Under grid consumption, pick the **statistics** entries (chart icon), not the sensor entities (lightning icon):
    - `FPL <account> Hourly Usage` → statistic ID `fpl:<account>_hourly_usage`
    - `FPL <account> Hourly Cost` → statistic ID `fpl:<account>_hourly_cost`
-3. Solar / net-metered accounts: under return to grid, pick `FPL <account> Hourly Return` → statistic ID `fpl:<account>_hourly_return`. FPL reports each hour as net energy, so hours with a net export count as return and hours with a net import count as usage. The return statistic appears only once the account has returned energy.
+3. Solar / net-metered accounts: under return to grid, pick `FPL <account> Hourly Return` → statistic ID `fpl:<account>_hourly_return`. Hourly usage and return come from the meter's delivered and received channels; where FPL omits them, hours with a net export count as return and hours with a net import count as usage. The return statistic appears only once the account has returned energy.
 4. Replace `<account>` with your FPL account number. On first setup, wait a few minutes for the integration to backfill hourly data before expecting charts to populate.
 
 ---

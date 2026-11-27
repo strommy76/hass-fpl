@@ -153,6 +153,34 @@ class HourlyPublishingTests(unittest.IsolatedAsyncioTestCase):
         # Cost stays net: credits for returned energy reduce the bill.
         self.assertEqual([round(row["sum"], 2) for row in cost], [50.2, 49.9, 49.9])
 
+    async def test_prefers_meter_delivered_and_received_channels(self):
+        coordinator = object.__new__(FplDataUpdateCoordinator)
+        coordinator.hass = object()
+        coordinator._get_sum_before = AsyncMock(return_value=0.0)
+        # A mixed hour: 1.0 imported and 3.0 exported, net -2.0.
+        hourly = [
+            {
+                "readTime": datetime(2026, 7, 26, 9),
+                "kwhActual": -2.0,
+                "netDelivered": 1.0,
+                "netReceived": 3.0,
+                "billingCharged": -0.1,
+            }
+        ]
+
+        with patch.object(
+            coordinator_module, "async_add_external_statistics"
+        ) as add_statistics:
+            await coordinator._publish_hourly_statistics("account", hourly)
+
+        calls_by_id = {
+            call.args[1]["statistic_id"]: call for call in add_statistics.call_args_list
+        }
+        usage = calls_by_id["fpl:account_hourly_usage"].args[2]
+        returned = calls_by_id["fpl:account_hourly_return"].args[2]
+        self.assertEqual([row["state"] for row in usage], [1.0])
+        self.assertEqual([row["state"] for row in returned], [3.0])
+
     async def test_keeps_return_series_continuous_on_days_without_export(self):
         coordinator = object.__new__(FplDataUpdateCoordinator)
         coordinator.hass = object()

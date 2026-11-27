@@ -153,6 +153,36 @@ class HourlyPublishingTests(unittest.IsolatedAsyncioTestCase):
         # Cost stays net: credits for returned energy reduce the bill.
         self.assertEqual([round(row["sum"], 2) for row in cost], [50.2, 49.9, 49.9])
 
+    async def test_keeps_return_series_continuous_on_days_without_export(self):
+        coordinator = object.__new__(FplDataUpdateCoordinator)
+        coordinator.hass = object()
+        coordinator._get_sum_before = AsyncMock(
+            side_effect=lambda statistic_id, _start: {
+                "fpl:account_hourly_usage": 100.0,
+                "fpl:account_hourly_cost": 50.0,
+                "fpl:account_hourly_return": 10.0,
+            }[statistic_id]
+        )
+        hourly = [
+            {
+                "readTime": datetime(2026, 7, 26, 21),
+                "kwhActual": 1.0,
+                "billingCharged": 0.1,
+            }
+        ]
+
+        with patch.object(
+            coordinator_module, "async_add_external_statistics"
+        ) as add_statistics:
+            await coordinator._publish_hourly_statistics("account", hourly)
+
+        calls_by_id = {
+            call.args[1]["statistic_id"]: call for call in add_statistics.call_args_list
+        }
+        self.assertIn("fpl:account_hourly_return", calls_by_id)
+        returned = calls_by_id["fpl:account_hourly_return"].args[2]
+        self.assertEqual([row["sum"] for row in returned], [10.0])
+
 
 class HourlySchedulingTests(unittest.IsolatedAsyncioTestCase):
     """Test retry and startup repair scheduling."""

@@ -111,17 +111,28 @@ class FplDataUpdateCoordinator(DataUpdateCoordinator):
         for start, h in normalized:
             cost = h.get("billingCharged")
             net = h.get("kwhActual")
+            delivered = h.get("netDelivered")
+            received = h.get("netReceived")
 
             if cost is not None:
                 cost_sum += cost
                 cost_stats.append(StatisticData(start=start, sum=cost_sum, state=cost))
 
-            if net is not None:
-                # Net-metered (solar) accounts report kwhActual as signed net
-                # energy: negative hours are energy returned to the grid. The
-                # Energy dashboard needs non-negative consumption and return.
+            if delivered is not None and received is not None:
+                # Net-metered accounts: use the meter's own import and export
+                # channels, which keep flow in both directions within an hour.
+                usage = delivered
+                returned = received
+            elif net is not None:
+                # Without those channels kwhActual is signed net energy, so
+                # negative hours are energy returned to the grid. The Energy
+                # dashboard needs non-negative consumption and return.
                 usage = max(net, 0.0)
                 returned = max(-net, 0.0)
+            else:
+                usage = None
+
+            if usage is not None:
                 usage_sum += usage
                 return_sum += returned
                 usage_stats.append(

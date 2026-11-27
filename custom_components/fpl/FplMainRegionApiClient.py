@@ -544,6 +544,10 @@ class FplMainRegionApiClient:
                             "readTime": read_time,  # This is the end of the hour, for example 1AM.
                             "billingCharged": hour_usage.get("billingCharged"),
                             "kwhActual": hour_usage["kwhActual"],
+                            # Net-metered accounts: the meter's delivered
+                            # (import) and received (export) channels.
+                            "netDelivered": hour_usage.get("netDelivered"),
+                            "netReceived": hour_usage.get("netReceived"),
                             "reading": hour_usage["reading"],
                         }
                     )

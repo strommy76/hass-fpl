@@ -9,9 +9,9 @@ from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, Upda
 from homeassistant.components.recorder.models import StatisticMeanType
 from homeassistant.components.recorder.statistics import (
     async_add_external_statistics,
+    get_last_statistics,
     StatisticData,
     StatisticMetaData,
-    statistics_during_period,
 )
 from homeassistant.core import HomeAssistant
 from homeassistant.components import recorder
@@ -29,6 +29,9 @@ SCAN_INTERVAL = timedelta(seconds=1200)
 # Anything more than 15 days may cause Cloudflare to block all of our requests.
 HOURLY_USAGE_BACKFILL_DAYS = 15
 HOURLY_USAGE_START_HOUR = 4
+# FPL rounds kwhActual, netDelivered and netReceived to 0.01 kWh, so
+# delivered - received can differ from kwhActual by up to 3 x 0.005 kWh.
+CHANNEL_TOLERANCE_KWH = 0.015
 
 _LOGGER: logging.Logger = logging.getLogger(__package__)
 
@@ -52,6 +55,32 @@ def _is_hourly_day_complete(hourly: list, target_date: date) -> bool:
     )
 
 
+def _hour_import_export(hour: dict) -> tuple[float, float] | None:
+    """Return (imported, exported) kWh for one FPL hourly reading.
+
+    Net-metered meters report delivered (import) and received (export)
+    channels, which keep flow in both directions within one hour. Without
+    them, kwhActual is signed net energy and is split on its sign.
+    """
+    net = hour.get("kwhActual")
+    delivered = hour.get("netDelivered")
+    received = hour.get("netReceived")
+    if delivered is not None and received is not None:
+        if net is None or abs(delivered - received - net) <= CHANNEL_TOLERANCE_KWH:
+            return delivered, received
+        _LOGGER.warning(
+            "FPL hourly channels disagree with net usage, using net: "
+            "readTime=%s delivered=%s received=%s kwhActual=%s",
+            hour.get("readTime"),
+            delivered,
+            received,
+            net,
+        )
+    if net is None:
+        return None
+    return max(net, 0.0), max(-net, 0.0)
+
+
 class FplDataUpdateCoordinator(DataUpdateCoordinator):
     """Class to manage fetching data from the API."""
 
@@ -59,30 +88,37 @@ class FplDataUpdateCoordinator(DataUpdateCoordinator):
         """Initialize."""
         self.api = client
         self.platforms = []
-        self._hourly_backfill_pending = True
-        self._finalized_hourly_dates: set[tuple[str, date]] = set()
 
         super().__init__(hass, _LOGGER, name=DOMAIN, update_interval=SCAN_INTERVAL)
 
-    async def _get_sum_before(self, stat_id: str, start: datetime) -> float:
+    async def _get_last_statistics(
+        self, statistic_ids: list[str]
+    ) -> dict[str, tuple[datetime, float]]:
+        """Return the start and sum of the last published hour per statistic."""
+
         def _read():
-            return statistics_during_period(
-                self.hass,
-                start - timedelta(hours=1),
-                start,
-                {stat_id},
-                "hour",
-                None,
-                types={"sum"},
-            )
+            last = {}
+            for statistic_id in statistic_ids:
+                rows = get_last_statistics(
+                    self.hass, 1, statistic_id, True, {"sum"}
+                ).get(statistic_id)
+                if rows:
+                    last[statistic_id] = (
+                        dt_util.utc_from_timestamp(rows[0]["start"]),
+                        float(rows[0]["sum"] or 0.0),
+                    )
+            return last
 
-        result = await recorder.get_instance(self.hass).async_add_executor_job(_read)
+        return await recorder.get_instance(self.hass).async_add_executor_job(_read)
 
-        if rows := result.get(stat_id):
-            return float(rows[-1]["sum"] or 0.0)
-        return 0.0
+    async def _publish_hourly_statistics(
+        self, account: str, hourly: list, last: dict[str, tuple[datetime, float]]
+    ) -> None:
+        """Append hours after each statistic's last published hour.
 
-    async def _publish_hourly_statistics(self, account: str, hourly: list) -> None:
+        Published hours are never rewritten, so a partial or failed fetch
+        cannot change history that is already in the recorder.
+        """
         stat_id_usage = f"{DOMAIN}:{account}_hourly_usage"
         stat_id_cost = f"{DOMAIN}:{account}_hourly_cost"
         stat_id_return = f"{DOMAIN}:{account}_hourly_return"
@@ -95,51 +131,37 @@ class FplDataUpdateCoordinator(DataUpdateCoordinator):
             read_time_utc = _fpl_read_time(read_time).astimezone(dt_util.UTC)
             read_time_utc = read_time_utc.replace(minute=0, second=0, microsecond=0)
             normalized.append((read_time_utc - timedelta(hours=1), hour))
-
-        if not normalized:
-            return
-
         normalized.sort(key=lambda item: item[0])
-        first_start = normalized[0][0]
-        usage_sum = await self._get_sum_before(stat_id_usage, first_start)
-        cost_sum = await self._get_sum_before(stat_id_cost, first_start)
-        return_sum = await self._get_sum_before(stat_id_return, first_start)
+
+        def _resume(statistic_id: str) -> tuple[datetime | None, float]:
+            return last.get(statistic_id, (None, 0.0))
+
+        usage_after, usage_sum = _resume(stat_id_usage)
+        cost_after, cost_sum = _resume(stat_id_cost)
+        return_after, return_sum = _resume(stat_id_return)
 
         cost_stats = []
         usage_stats = []
         return_stats = []
         for start, h in normalized:
             cost = h.get("billingCharged")
-            net = h.get("kwhActual")
-            delivered = h.get("netDelivered")
-            received = h.get("netReceived")
-
-            if cost is not None:
+            if cost is not None and (cost_after is None or start > cost_after):
                 cost_sum += cost
                 cost_stats.append(StatisticData(start=start, sum=cost_sum, state=cost))
 
-            if delivered is not None and received is not None:
-                # Net-metered accounts: use the meter's own import and export
-                # channels, which keep flow in both directions within an hour.
-                usage = delivered
-                returned = received
-            elif net is not None:
-                # Without those channels kwhActual is signed net energy, so
-                # negative hours are energy returned to the grid. The Energy
-                # dashboard needs non-negative consumption and return.
-                usage = max(net, 0.0)
-                returned = max(-net, 0.0)
-            else:
-                usage = None
-
-            if usage is not None:
-                usage_sum += usage
-                return_sum += returned
+            energy = _hour_import_export(h)
+            if energy is None:
+                continue
+            imported, exported = energy
+            if usage_after is None or start > usage_after:
+                usage_sum += imported
                 usage_stats.append(
-                    StatisticData(start=start, sum=usage_sum, state=usage)
+                    StatisticData(start=start, sum=usage_sum, state=imported)
                 )
+            if return_after is None or start > return_after:
+                return_sum += exported
                 return_stats.append(
-                    StatisticData(start=start, sum=return_sum, state=returned)
+                    StatisticData(start=start, sum=return_sum, state=exported)
                 )
 
         if cost_stats:
@@ -182,8 +204,6 @@ class FplDataUpdateCoordinator(DataUpdateCoordinator):
 
             async_add_external_statistics(self.hass, metadata, return_stats)
 
-        return cost_sum, usage_sum
-
     async def _async_update_data(self):
         try:
             data = await self.api.async_get_data()
@@ -193,40 +213,35 @@ class FplDataUpdateCoordinator(DataUpdateCoordinator):
                     return data
 
                 yesterday = now.date() - timedelta(days=1)
-                is_backfill = self._hourly_backfill_pending
-                if is_backfill:
-                    target_dates = [
-                        now.date() - timedelta(days=offset)
-                        for offset in range(HOURLY_USAGE_BACKFILL_DAYS, 0, -1)
-                    ]
-                else:
-                    target_dates = [yesterday]
+                oldest = now.date() - timedelta(days=HOURLY_USAGE_BACKFILL_DAYS)
 
-                accounts = data.get(CONF_ACCOUNTS, [])
-                _LOGGER.debug(
-                    "Hourly statistics: now=%s accounts=%s backfill=%s",
-                    now,
-                    accounts,
-                    self._hourly_backfill_pending,
-                )
-                backfill_complete = bool(accounts)
-                for account in accounts:
+                for account in data.get(CONF_ACCOUNTS, []):
                     premise = data.get(account, {}).get("premise")
-                    complete_dates = []
+                    last = await self._get_last_statistics(
+                        [
+                            f"{DOMAIN}:{account}_hourly_usage",
+                            f"{DOMAIN}:{account}_hourly_cost",
+                            f"{DOMAIN}:{account}_hourly_return",
+                        ]
+                    )
+                    # Resume on the day after the last published usage hour.
+                    first = oldest
+                    if usage_last := last.get(f"{DOMAIN}:{account}_hourly_usage"):
+                        last_end = usage_last[0] + timedelta(hours=1)
+                        first = max(oldest, last_end.astimezone(FPL_TIMEZONE).date())
+
+                    target_dates = [
+                        first + timedelta(days=offset)
+                        for offset in range((yesterday - first).days + 1)
+                    ]
                     all_hourly = []
                     for target_date in target_dates:
-                        if (
-                            not is_backfill
-                            and (account, target_date) in self._finalized_hourly_dates
-                        ):
-                            continue
                         _LOGGER.debug(
                             "Fetching FPL hourly usage: account=%s premise=%s date=%s",
                             account,
                             premise,
                             target_date,
                         )
-                        started = dt_util.utcnow()
                         try:
                             hourly = await self.api.apiClient.get_hourly_usage(
                                 account, premise, target_date
@@ -239,32 +254,23 @@ class FplDataUpdateCoordinator(DataUpdateCoordinator):
                                 error,
                             )
                             hourly = []
-                        elapsed = (dt_util.utcnow() - started).total_seconds()
-                        _LOGGER.debug(
-                            "FPL hourly response: account=%s date=%s readings=%d complete=%s elapsed=%.3fs",
-                            account,
-                            target_date,
-                            len(hourly),
-                            _is_hourly_day_complete(hourly, target_date),
-                            elapsed,
-                        )
-                        if _is_hourly_day_complete(hourly, target_date):
-                            all_hourly.extend(hourly)
-                            complete_dates.append(target_date)
+                        if not _is_hourly_day_complete(hourly, target_date):
+                            # Statistics are append-only and contiguous: a day
+                            # FPL has not finished stops the run, and the next
+                            # update resumes from it.
+                            _LOGGER.debug(
+                                "FPL hourly day incomplete: account=%s date=%s readings=%d",
+                                account,
+                                target_date,
+                                len(hourly),
+                            )
+                            break
+                        all_hourly.extend(hourly)
                         if len(target_dates) > 1:
                             await asyncio.sleep(1)
 
-                    if is_backfill and len(complete_dates) != len(target_dates):
-                        backfill_complete = False
-
                     if all_hourly:
-                        await self._publish_hourly_statistics(account, all_hourly)
-                        self._finalized_hourly_dates.update(
-                            (account, target_date) for target_date in complete_dates
-                        )
-
-                if is_backfill:
-                    self._hourly_backfill_pending = not backfill_complete
+                        await self._publish_hourly_statistics(account, all_hourly, last)
 
                 return data
             finally:

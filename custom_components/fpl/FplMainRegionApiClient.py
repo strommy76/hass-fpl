@@ -456,8 +456,6 @@ class FplMainRegionApiClient:
                     daily_usage = json_data.get("DailyUsage") or {}
                     if _usage_block_ok(daily_usage):
                         day_usage = _find_daily_usage_row(daily_usage)
-                        # TEMP DIAGNOSTIC (fork only): full daily row
-                        _LOGGER.warning("TEMP DIAG daily row=%s", day_usage)
                         if day_usage:
                             read_time = _parse_daily_read_time(
                                 day_usage.get("readTime")
@@ -531,25 +529,6 @@ class FplMainRegionApiClient:
                     len(hourly_usage),
                 )
 
-                # TEMP DIAGNOSTIC (fork only): one full day of hourly fields
-                if hourly_usage and not getattr(self, "_day_sample_logged", False):
-                    self._day_sample_logged = True
-                    _LOGGER.warning(
-                        "TEMP DIAG hourly date=%s rows=%s",
-                        date,
-                        [
-                            (
-                                r.get("readTime"),
-                                r.get("reading"),
-                                r.get("kwhActual"),
-                                r.get("kwhUsed"),
-                                r.get("netDelivered"),
-                                r.get("netReceived"),
-                                r.get("billingCharged"),
-                            )
-                            for r in hourly_usage
-                        ],
-                    )
                 for hour_usage in hourly_usage:
                     if not isinstance(hour_usage, dict):
                         continue

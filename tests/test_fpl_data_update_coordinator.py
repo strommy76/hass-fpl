@@ -57,9 +57,10 @@ class HourlyPublishingTests(unittest.IsolatedAsyncioTestCase):
             )
         )
         coordinator._get_sum_before = AsyncMock(
-            side_effect=lambda statistic_id, _start: (
-                100.0 if statistic_id.endswith("_hourly_usage") else 50.0
-            )
+            side_effect=lambda statistic_id, _start: {
+                "fpl:account_hourly_usage": 100.0,
+                "fpl:account_hourly_cost": 50.0,
+            }.get(statistic_id, 0.0)
         )
         hourly = [
             {
@@ -86,8 +87,7 @@ class HourlyPublishingTests(unittest.IsolatedAsyncioTestCase):
             )
 
         calls_by_id = {
-            call.args[1]["statistic_id"]: call
-            for call in add_statistics.call_args_list
+            call.args[1]["statistic_id"]: call for call in add_statistics.call_args_list
         }
         self.assertIn("fpl:account_hourly_usage", calls_by_id)
         self.assertIn("fpl:account_hourly_cost", calls_by_id)
@@ -102,6 +102,56 @@ class HourlyPublishingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([row["state"] for row in usage], [2.0, 3.0])
         self.assertEqual([row["sum"] for row in usage], [102.0, 105.0])
         self.assertEqual([row["sum"] for row in cost], [50.2, 50.5])
+
+    async def test_splits_net_metered_hours_into_usage_and_return(self):
+        coordinator = object.__new__(FplDataUpdateCoordinator)
+        coordinator.hass = object()
+        coordinator._get_sum_before = AsyncMock(
+            side_effect=lambda statistic_id, _start: {
+                "fpl:account_hourly_usage": 100.0,
+                "fpl:account_hourly_cost": 50.0,
+                "fpl:account_hourly_return": 10.0,
+            }[statistic_id]
+        )
+        hourly = [
+            {
+                "readTime": datetime(2026, 7, 26, hour),
+                "kwhActual": kwh,
+                "billingCharged": cost,
+            }
+            for hour, kwh, cost in [(11, 1.5, 0.2), (12, -2.0, -0.3), (13, 0.0, 0.0)]
+        ]
+
+        with patch.object(
+            coordinator_module, "async_add_external_statistics"
+        ) as add_statistics:
+            await coordinator._publish_hourly_statistics("account", hourly)
+
+        calls_by_id = {
+            call.args[1]["statistic_id"]: call for call in add_statistics.call_args_list
+        }
+        self.assertEqual(
+            set(calls_by_id),
+            {
+                "fpl:account_hourly_usage",
+                "fpl:account_hourly_cost",
+                "fpl:account_hourly_return",
+            },
+        )
+        return_metadata = calls_by_id["fpl:account_hourly_return"].args[1]
+        self.assertEqual(
+            return_metadata["unit_class"], coordinator_module.EnergyConverter.UNIT_CLASS
+        )
+        self.assertEqual(return_metadata["unit_of_measurement"], "kWh")
+        usage = calls_by_id["fpl:account_hourly_usage"].args[2]
+        returned = calls_by_id["fpl:account_hourly_return"].args[2]
+        cost = calls_by_id["fpl:account_hourly_cost"].args[2]
+        self.assertEqual([row["state"] for row in usage], [1.5, 0.0, 0.0])
+        self.assertEqual([row["sum"] for row in usage], [101.5, 101.5, 101.5])
+        self.assertEqual([row["state"] for row in returned], [0.0, 2.0, 0.0])
+        self.assertEqual([row["sum"] for row in returned], [10.0, 12.0, 12.0])
+        # Cost stays net: credits for returned energy reduce the bill.
+        self.assertEqual([round(row["sum"], 2) for row in cost], [50.2, 49.9, 49.9])
 
 
 class HourlySchedulingTests(unittest.IsolatedAsyncioTestCase):

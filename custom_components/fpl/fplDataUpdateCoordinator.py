@@ -85,6 +85,7 @@ class FplDataUpdateCoordinator(DataUpdateCoordinator):
     async def _publish_hourly_statistics(self, account: str, hourly: list) -> None:
         stat_id_usage = f"{DOMAIN}:{account}_hourly_usage"
         stat_id_cost = f"{DOMAIN}:{account}_hourly_cost"
+        stat_id_return = f"{DOMAIN}:{account}_hourly_return"
 
         normalized = []
         for hour in hourly:
@@ -102,21 +103,32 @@ class FplDataUpdateCoordinator(DataUpdateCoordinator):
         first_start = normalized[0][0]
         usage_sum = await self._get_sum_before(stat_id_usage, first_start)
         cost_sum = await self._get_sum_before(stat_id_cost, first_start)
+        return_sum = await self._get_sum_before(stat_id_return, first_start)
 
         cost_stats = []
         usage_stats = []
+        return_stats = []
         for start, h in normalized:
             cost = h.get("billingCharged")
-            usage = h.get("kwhActual")
+            net = h.get("kwhActual")
 
             if cost is not None:
                 cost_sum += cost
                 cost_stats.append(StatisticData(start=start, sum=cost_sum, state=cost))
 
-            if usage is not None:
+            if net is not None:
+                # Net-metered (solar) accounts report kwhActual as signed net
+                # energy: negative hours are energy returned to the grid. The
+                # Energy dashboard needs non-negative consumption and return.
+                usage = max(net, 0.0)
+                returned = max(-net, 0.0)
                 usage_sum += usage
+                return_sum += returned
                 usage_stats.append(
                     StatisticData(start=start, sum=usage_sum, state=usage)
+                )
+                return_stats.append(
+                    StatisticData(start=start, sum=return_sum, state=returned)
                 )
 
         if cost_stats:
@@ -144,6 +156,20 @@ class FplDataUpdateCoordinator(DataUpdateCoordinator):
             )
 
             async_add_external_statistics(self.hass, metadata, usage_stats)
+
+        # Only accounts that have ever returned energy get a return statistic.
+        if return_stats and return_sum > 0:
+            metadata = StatisticMetaData(
+                mean_type=StatisticMeanType.NONE,
+                has_sum=True,
+                source=DOMAIN,
+                name=f"FPL {account} Hourly Return",
+                statistic_id=stat_id_return,
+                unit_class=EnergyConverter.UNIT_CLASS,
+                unit_of_measurement="kWh",
+            )
+
+            async_add_external_statistics(self.hass, metadata, return_stats)
 
         return cost_sum, usage_sum
 
